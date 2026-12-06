@@ -128,6 +128,10 @@ class ClickFastDetector:
 class FishingBot:
     """Runs the Hold -> Wait for 'Click Fast!' -> 15 Fast Clicks -> Repeat loop."""
 
+    LOG_TAG = "FISHING"
+    FARM_NAME = "Fishing Farm"
+    MODE = "fishing"
+
     def __init__(
         self,
         controller,
@@ -192,16 +196,18 @@ class FishingBot:
                 self.catch_count,
             )
 
-    def start(self, index: int, config: FishingConfig):
+    def start(self, index: int, config: FishingConfig, wait_for: Optional[List[threading.Thread]] = None):
         with self._lock:
             if self.running:
                 return
             # Signal any lingering old worker to stop. Don't join() here: start() runs on the
             # Tk main thread, and the old worker's log/state callbacks need the main thread,
             # so joining would freeze the UI. Each worker has its own stop_event, and the new
-            # worker waits briefly for `prev_thread` in the background before touching ADB.
+            # worker waits briefly for previous workers in the background before touching ADB.
             self._stop_event.set()
-            prev_thread = self._worker_thread
+            prev_threads = [t for t in (wait_for or []) if t is not None]
+            if self._worker_thread is not None:
+                prev_threads.append(self._worker_thread)
 
             self.target_index = index
             self.config = config
@@ -211,7 +217,7 @@ class FishingBot:
             self._stop_event = stop_event
             worker = threading.Thread(
                 target=self._run_loop,
-                args=(index, config, stop_event, prev_thread),
+                args=(index, config, stop_event, prev_threads),
                 daemon=True,
             )
             self._worker_thread = worker
@@ -237,7 +243,7 @@ class FishingBot:
             catches = self.catch_count
             self._last_emitted = ("STOPPED", loops, catches)
 
-        self.on_log(f"[FISHING{tag}] Stopping Fishing Farm loop...")
+        self.on_log(f"[{self.LOG_TAG}{tag}] Stopping {self.FARM_NAME} loop...")
         try:
             self.on_state_change("STOPPED", loops, catches)
         except Exception:
@@ -256,22 +262,34 @@ class FishingBot:
             time.sleep(min(step_sec, max(0.01, remaining)))
         return not stop_event.is_set()
 
+    @staticmethod
+    def _wait_previous_workers(
+        stop_event: threading.Event,
+        prev_threads: Optional[List[threading.Thread]],
+        max_wait: float = 3.0,
+    ) -> bool:
+        """Waits (bounded) for older workers on this instance to exit. False if stopped meanwhile."""
+        if not prev_threads:
+            return not stop_event.is_set()
+        if isinstance(prev_threads, threading.Thread):
+            prev_threads = [prev_threads]
+        end = time.monotonic() + max_wait
+        for t in prev_threads:
+            while t.is_alive() and time.monotonic() < end:
+                if stop_event.is_set():
+                    return False
+                time.sleep(0.05)
+        return not stop_event.is_set()
+
     def _run_loop(
         self,
         index: int,
         cfg: FishingConfig,
         stop_event: threading.Event,
-        prev_thread: Optional[threading.Thread] = None,
+        prev_threads: Optional[List[threading.Thread]] = None,
     ):
         try:
-            if prev_thread is not None and prev_thread.is_alive():
-                wait_prev_end = time.monotonic() + 3.0
-                while prev_thread.is_alive() and time.monotonic() < wait_prev_end:
-                    if stop_event.is_set():
-                        return
-                    time.sleep(0.05)
-
-            if stop_event.is_set():
+            if not self._wait_previous_workers(stop_event, prev_threads):
                 return
 
             self.on_log(
@@ -487,7 +505,12 @@ class FishingBot:
 
 
 class MultiFishingManager:
-    """Manages independent FishingBot workers across multiple LDPlayer instances in parallel."""
+    """
+    Manages independent farm workers across multiple LDPlayer instances in parallel.
+
+    Supports every farm mode: a `FishingConfig` starts a FishingBot, a
+    `SwitchHitConfig` starts a SwitchHitBot. Each instance runs one worker at a time.
+    """
 
     def __init__(
         self,
@@ -499,64 +522,112 @@ class MultiFishingManager:
         self.on_log = on_log
         self.on_state_change = on_state_change
         self._lock = threading.Lock()
-        self._bots: Dict[int, FishingBot] = {}
+        # One bot per (instance, mode) so each mode keeps its own counters.
+        self._bots: Dict[int, Dict[str, FishingBot]] = {}
+        self._active_mode: Dict[int, str] = {}
 
-    def _get_or_create_bot(self, index: int) -> FishingBot:
+    @staticmethod
+    def _bot_class_for(config) -> type:
+        from core.switch_hit_bot import SwitchHitBot, SwitchHitConfig
+
+        if isinstance(config, SwitchHitConfig):
+            return SwitchHitBot
+        return FishingBot
+
+    def _active_bot(self, index: int) -> Optional[FishingBot]:
+        """Returns the running bot for an instance, else the most recently started one."""
         with self._lock:
-            bot = self._bots.get(index)
-            if bot is None:
-                bot = FishingBot(
-                    controller=self.controller,
-                    on_log=self.on_log,
-                    on_state_change=lambda state, loops, catches, idx=index: self.on_state_change(
-                        idx, state, loops, catches
-                    ),
-                )
-                self._bots[index] = bot
-            return bot
+            mode_bots = dict(self._bots.get(index, {}))
+            active_mode = self._active_mode.get(index)
+        for bot in mode_bots.values():
+            if bot.get_snapshot()[0]:
+                return bot
+        return mode_bots.get(active_mode) if active_mode else None
 
-    def start(self, index: int, config: FishingConfig):
-        bot = self._get_or_create_bot(index)
-        bot.start(index, config)
+    def _all_bots(self) -> List[FishingBot]:
+        with self._lock:
+            return [b for mode_bots in self._bots.values() for b in mode_bots.values()]
+
+    def start(self, index: int, config) -> bool:
+        bot_cls = self._bot_class_for(config)
+        with self._lock:
+            mode_bots = self._bots.setdefault(index, {})
+            for other in mode_bots.values():
+                if type(other) is not bot_cls and other.get_snapshot()[0]:
+                    running_name = other.FARM_NAME
+                    break
+            else:
+                running_name = None
+            if running_name is None:
+                bot = mode_bots.get(bot_cls.MODE)
+                if bot is None:
+                    bot = bot_cls(
+                        controller=self.controller,
+                        on_log=self.on_log,
+                        on_state_change=lambda state, loops, catches, idx=index: self.on_state_change(
+                            idx, state, loops, catches
+                        ),
+                    )
+                    mode_bots[bot_cls.MODE] = bot
+                # A just-stopped worker of another mode may still be finishing its ADB command;
+                # the new worker waits for it so the two never send input at the same time.
+                wait_for = [
+                    o._worker_thread
+                    for o in mode_bots.values()
+                    if o is not bot and o._worker_thread is not None and o._worker_thread.is_alive()
+                ]
+                self._active_mode[index] = bot_cls.MODE
+        if running_name is not None:
+            self.on_log(
+                f"[WARN] Instance #{index} is already running {running_name}. Stop it first."
+            )
+            return False
+        bot.start(index, config, wait_for=wait_for)
+        return True
+
+    def get_mode(self, index: int) -> Optional[str]:
+        bot = self._active_bot(index)
+        return bot.MODE if bot is not None else None
 
     def stop(self, index: int):
         with self._lock:
-            bot = self._bots.get(index)
-        if bot is not None:
-            bot.stop()
-
-    def stop_all(self):
-        with self._lock:
-            bots = list(self._bots.values())
+            bots = list(self._bots.get(index, {}).values())
         for bot in bots:
             bot.stop()
 
+    def stop_all(self):
+        for bot in self._all_bots():
+            bot.stop()
+
     def is_running(self, index: int) -> bool:
-        with self._lock:
-            bot = self._bots.get(index)
+        bot = self._active_bot(index)
         return bot.get_snapshot()[0] if bot is not None else False
 
     def any_running(self) -> bool:
-        with self._lock:
-            bots = list(self._bots.values())
-        return any(bot.get_snapshot()[0] for bot in bots)
+        return any(bot.get_snapshot()[0] for bot in self._all_bots())
 
     def running_indices(self) -> List[int]:
         with self._lock:
-            items = list(self._bots.items())
-        return sorted(idx for idx, bot in items if bot.get_snapshot()[0])
+            indices = list(self._bots.keys())
+        return sorted(idx for idx in indices if self.is_running(idx))
 
     def get_state(self, index: int) -> str:
-        with self._lock:
-            bot = self._bots.get(index)
+        bot = self._active_bot(index)
         return bot.get_snapshot()[1] if bot is not None else "IDLE"
 
-    def get_catches(self, index: int) -> int:
-        with self._lock:
-            bot = self._bots.get(index)
+    def get_catches(self, index: int, mode: Optional[str] = None) -> int:
+        """Count for the instance's active mode, or for a specific `mode`."""
+        if mode is None:
+            bot = self._active_bot(index)
+        else:
+            with self._lock:
+                bot = self._bots.get(index, {}).get(mode)
         return bot.get_snapshot()[3] if bot is not None else 0
 
-    def total_catches(self) -> int:
-        with self._lock:
-            bots = list(self._bots.values())
-        return sum(bot.get_snapshot()[3] for bot in bots)
+    def total_catches(self, mode: Optional[str] = None) -> int:
+        """Total catches/cycles across instances, optionally only for one mode."""
+        return sum(
+            bot.get_snapshot()[3]
+            for bot in self._all_bots()
+            if mode is None or bot.MODE == mode
+        )

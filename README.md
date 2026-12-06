@@ -33,6 +33,27 @@
 - **Built-in Macro Presets** — Switch between **Fast**, **Balanced**, and **Safe** presets or fine-tune hold time, bite timeout, click count, click interval, multi-burst mode, cooldown, and cast coordinates.
 - **ADB Studio & Diagnostics** — Built-in settings dialog to auto-detect LDPlayer installations, manage emulator lifecycle, run ADB tap/keyevent/shell tests, and inspect live emulator screenshots with **click-to-pick coordinates**.
 - **Obsidian Studio Dark UI** — High-contrast CustomTkinter interface with live instance cards, per-instance state badges, catch counters, and a real-time activity console.
+- **Two Farm Modes** — Pick **Fishing** or **Switch Hit** from the header. Start buttons run the selected mode; different instances can run different modes at the same time.
+
+### Switch Hit Mode
+
+Loops through hotbar slots `1 → 0` forever (slot `2` is skipped by default). Click any slot number to include or exclude it.
+
+| Speed | Delay per switch |
+| :--- | :---: |
+| **Fast** | `50 ms` |
+| **Normal** | `200 ms` |
+| **Slow** | `500 ms` |
+
+- **Switch Delay** can be set to any value (`0`–`10000 ms`).
+- **Auto-Detect Hotbar** (enabled by default) automatically detects the emulator resolution and exact hotbar slot positions (works whether you have 8, 9, or 10 items on the hotbar).
+- **Slot 1 / Slot 0 X** and **Hotbar Y** are used as manual fallback coordinates when Auto-Detect is turned off.
+- **Auto Move (Optional, Off by default):**
+  - **Off** — Stay in place and only switch items.
+  - **Auto Monster** — Scans live frames for the nearest moving monster (world-agnostic motion detection that ignores static rocks, walls, portals, and AoE flashes) and walks toward it using virtual keyboard WASD keys while Switch Hit keeps firing nonstop, with automatic obstacle & teleport-portal avoidance (never moves closer to glowing portals and proactively retreats/rotates away), arena roaming when clear, and a wall-stuck / no-monster recovery helper that tests camera movement first when stuck for 5s and runs long recovery moves (`S` → `S+A` → `S+D` → `W`, `1000ms` each, stopping early as soon as a monster is spotted and skipping any step that would move closer to a portal).
+  - **Smart Camera (Optional, ON by default for Auto Monster)** — Automatically zooms out and sets a high ~55° bird's-eye overview angle on start, widens the upper scan area, rotates away from blocking walls, and sweeps the camera when searching for monsters (using keyboard camera controls so Switch Hit never pauses).
+  - **Random Move** — Smooth tethered 8-way WASD patrol that stays near your starting area instead of wandering into a corner.
+  - **Step (`ms`) / Wait (`s`)** — Fine-tune movement duration and optional wait time before the next move (`0–60s`; defaults to `3.0s` for Random Move and `0.4s` for Auto Monster).
 
 ---
 

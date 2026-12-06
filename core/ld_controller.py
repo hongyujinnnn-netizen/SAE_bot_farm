@@ -1,6 +1,7 @@
 import io
 import json
 import os
+import re
 import subprocess
 import threading
 import time
@@ -92,10 +93,25 @@ class LDInstance:
 class LDController:
     """Detects and controls LDPlayer instances via ldconsole.exe and adb.exe."""
 
+    MOVE_EVDEV_SCANCODES = {"W": 17, "A": 30, "S": 31, "D": 32}
+    CAMERA_EVDEV_SCANCODES = {"LEFT": 105, "RIGHT": 106, "OUT": 24, "IN": 23}
+    ALL_EVDEV_SCANCODES = {**MOVE_EVDEV_SCANCODES, **CAMERA_EVDEV_SCANCODES}
+    MOVE_ANDROID_KEYCODES = {
+        "W": "KEYCODE_W",
+        "A": "KEYCODE_A",
+        "S": "KEYCODE_S",
+        "D": "KEYCODE_D",
+        "LEFT": "KEYCODE_DPAD_LEFT",
+        "RIGHT": "KEYCODE_DPAD_RIGHT",
+        "OUT": "KEYCODE_O",
+        "IN": "KEYCODE_I",
+    }
+
     def __init__(self, install_dir: Optional[str] = None):
         self.installations: List[LDInstallation] = self.detect_installations()
         self.current_install: Optional[LDInstallation] = None
         self._serial_cache: Dict[int, str] = {}
+        self._kbd_dev_cache: Dict[int, str] = {}
         self._adb_client = None
         self._cache_lock = threading.Lock()
 
@@ -246,6 +262,7 @@ class LDController:
     def reset_adb_cache(self):
         with self._cache_lock:
             self._serial_cache.clear()
+            self._kbd_dev_cache.clear()
             self._adb_client = None
 
     def set_install_dir(self, install_dir: str) -> bool:
@@ -993,6 +1010,214 @@ class LDController:
         if ok:
             return True, f"Sent keyevent {keycode} to instance #{index}"
         return False, f"Keyevent failed: {out}"
+
+    def detect_keyboard_device(
+        self,
+        index: int,
+        use_cache: bool = True,
+        stop_event: Optional[threading.Event] = None,
+    ) -> Optional[str]:
+        """Finds the Android `/dev/input/eventX` keyboard device supporting WASD scancodes."""
+        if use_cache:
+            with self._cache_lock:
+                cached = self._kbd_dev_cache.get(index)
+            if cached:
+                return cached
+
+        ok, out = self.adb_shell(
+            index, "getevent -S -p", timeout=5.0, stop_event=stop_event
+        )
+        if not ok or not out:
+            return None
+
+        best_dev: Optional[str] = None
+        fallback_dev: Optional[str] = None
+        cur_dev: Optional[str] = None
+        cur_name = ""
+        cur_block: List[str] = []
+
+        def _evaluate_block():
+            nonlocal best_dev, fallback_dev
+            if not cur_dev:
+                return
+            joined = " ".join(cur_block).lower()
+            has_wasd = (
+                "0011" in joined
+                and "001e" in joined
+                and "001f" in joined
+                and "0020" in joined
+            )
+            if has_wasd:
+                if cur_name == "input":
+                    best_dev = cur_dev
+                elif best_dev is None and any(k in cur_name for k in ("key", "kbd", "virtio")):
+                    best_dev = cur_dev
+                elif fallback_dev is None:
+                    fallback_dev = cur_dev
+
+        for line in out.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("add device "):
+                _evaluate_block()
+                cur_dev = stripped.split(":", 1)[1].strip() if ":" in stripped else None
+                cur_name = ""
+                cur_block = []
+            elif stripped.startswith("name:"):
+                cur_name = stripped.split(":", 1)[1].strip().strip('"').lower()
+            else:
+                cur_block.append(stripped)
+        _evaluate_block()
+
+        chosen = best_dev or fallback_dev
+        if chosen and re.fullmatch(r"/dev/input/event\d+", chosen):
+            with self._cache_lock:
+                self._kbd_dev_cache[index] = chosen
+            return chosen
+        return None
+
+    def release_movement_keys(self, index: int):
+        """Ensures all WASD and camera evdev keys are released so none can stay stuck."""
+        with self._cache_lock:
+            dev = self._kbd_dev_cache.get(index)
+        if not dev:
+            return
+        parts = [
+            f"sendevent {dev} 1 {code} 0"
+            for code in self.ALL_EVDEV_SCANCODES.values()
+        ]
+        parts.append(f"sendevent {dev} 0 0 0")
+        try:
+            self.adb_shell(index, "; ".join(parts), timeout=2.0)
+        except Exception:
+            pass
+
+    def _hold_evdev_keys(
+        self,
+        index: int,
+        keys: List[str],
+        duration_ms: int = 350,
+        stop_event: Optional[threading.Event] = None,
+        action_verb: str = "Moved",
+    ) -> Tuple[bool, str]:
+        norm_keys = [k.upper() for k in keys if k.upper() in self.ALL_EVDEV_SCANCODES]
+        if not norm_keys:
+            return False, "No valid keys provided"
+
+        duration_ms = max(50, min(5000, int(duration_ms)))
+        dur_sec = duration_ms / 1000.0
+        dev = self.detect_keyboard_device(index, use_cache=True, stop_event=stop_event)
+
+        if stop_event is not None and stop_event.is_set():
+            return False, f"{action_verb} cancelled"
+
+        if dev:
+            codes = [self.ALL_EVDEV_SCANCODES[k] for k in norm_keys]
+            down_cmds = [f"sendevent {dev} 1 {c} 1" for c in codes]
+            down_cmds.append(f"sendevent {dev} 0 0 0")
+            up_cmds = [f"sendevent {dev} 1 {c} 0" for c in codes]
+            up_cmds.append(f"sendevent {dev} 0 0 0")
+            script = (
+                "; ".join(down_cmds)
+                + f"; sleep {dur_sec:.3f} 2>/dev/null || true; "
+                + "; ".join(up_cmds)
+            )
+            ok, out = self.adb_shell(
+                index, script, timeout=dur_sec + 6.0, stop_event=stop_event
+            )
+            if stop_event is not None and stop_event.is_set():
+                self.release_movement_keys(index)
+                return False, f"{action_verb} cancelled"
+            if ok:
+                return True, f"{action_verb} {'+'.join(norm_keys)} ({duration_ms}ms)"
+            with self._cache_lock:
+                self._kbd_dev_cache.pop(index, None)
+            return False, f"{action_verb} failed: {out}"
+
+        kc_args = " ".join(self.MOVE_ANDROID_KEYCODES[k] for k in norm_keys)
+        ok, out = self.adb_shell(
+            index,
+            f"input keycombination -t {duration_ms} {kc_args}",
+            timeout=dur_sec + 6.0,
+            stop_event=stop_event,
+        )
+        if stop_event is not None and stop_event.is_set():
+            return False, f"{action_verb} cancelled"
+        if ok:
+            return True, f"{action_verb} {'+'.join(norm_keys)} ({duration_ms}ms)"
+        return False, f"{action_verb} failed: {out}"
+
+    def hold_movement_keys(
+        self,
+        index: int,
+        keys: List[str],
+        duration_ms: int = 350,
+        stop_event: Optional[threading.Event] = None,
+    ) -> Tuple[bool, str]:
+        """Holds one or more WASD movement keys for `duration_ms` without touching the touchscreen."""
+        wasd = [k.upper() for k in keys if k.upper() in self.MOVE_EVDEV_SCANCODES]
+        return self._hold_evdev_keys(
+            index, wasd, duration_ms=duration_ms, stop_event=stop_event, action_verb="Moved"
+        )
+
+    def rotate_camera(
+        self,
+        index: int,
+        direction: str = "right",
+        duration_ms: int = 380,
+        stop_event: Optional[threading.Event] = None,
+    ) -> Tuple[bool, str]:
+        """Rotates Roblox camera left or right using evdev arrow keys (zero touch interference)."""
+        key = "LEFT" if direction.lower().startswith("l") else "RIGHT"
+        return self._hold_evdev_keys(
+            index, [key], duration_ms=duration_ms, stop_event=stop_event, action_verb="Rotated camera"
+        )
+
+    def zoom_camera(
+        self,
+        index: int,
+        direction: str = "out",
+        duration_ms: int = 650,
+        stop_event: Optional[threading.Event] = None,
+    ) -> Tuple[bool, str]:
+        """Zooms Roblox camera out (KEY_O) or in (KEY_I) without touching the touchscreen."""
+        key = "IN" if direction.lower() == "in" else "OUT"
+        return self._hold_evdev_keys(
+            index, [key], duration_ms=duration_ms, stop_event=stop_event, action_verb="Zoomed camera"
+        )
+
+    def set_camera_overview(
+        self,
+        index: int,
+        screen_size: Tuple[int, int] = (1600, 900),
+        stop_event: Optional[threading.Event] = None,
+    ) -> Tuple[bool, str]:
+        """
+        Sets Roblox camera to a wide zoomed-out ~55° bird's-eye overview angle:
+        1) Zooms out with KEY_O
+        2) Tilts vertically down to max top-down stop, then backs off slightly to isometric ~55°.
+        """
+        w, h = max(320, int(screen_size[0])), max(240, int(screen_size[1]))
+        ok_z, msg_z = self.zoom_camera(index, "out", duration_ms=700, stop_event=stop_event)
+        if stop_event is not None and stop_event.is_set():
+            return False, "Camera setup cancelled"
+
+        cx = int(round(w * 0.50))
+        y_down1 = int(round(h * 0.25))
+        y_down2 = int(round(h * 0.58))
+        y_up1 = int(round(h * 0.50))
+        y_up2 = int(round(h * 0.41))
+        script = (
+            f"input swipe {cx} {y_down1} {cx} {y_down2} 220; "
+            f"sleep 0.100 2>/dev/null || true; "
+            f"input swipe {cx} {y_up1} {cx} {y_up2} 160"
+        )
+        ok_p, out_p = self.adb_shell(index, script, timeout=6.0, stop_event=stop_event)
+        if stop_event is not None and stop_event.is_set():
+            self._abort_android_input(index, "input swipe")
+            return False, "Camera setup cancelled"
+        if ok_p:
+            return True, f"Overview camera calibrated ({w}x{h})"
+        return False, f"Camera pitch failed: {out_p or msg_z}"
 
     def wait_until_ready(
         self,

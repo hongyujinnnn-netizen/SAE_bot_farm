@@ -10,6 +10,13 @@ import customtkinter as ctk
 from PIL import Image, ImageTk
 
 from core.fishing_bot import FishingConfig, MultiFishingManager
+from core.switch_hit_bot import (
+    HOTBAR_SLOTS,
+    MOVE_MODE_AUTO_MONSTER,
+    MOVE_MODE_OFF,
+    MOVE_MODE_RANDOM,
+    SwitchHitConfig,
+)
 from core.ld_controller import LDController, LDInstance
 from core.server_hopper import ServerHopper
 from ui.settings_dialog import ADBSettingsDialog
@@ -92,11 +99,38 @@ MACRO_PRESETS = {
 }
 
 
+MODE_FISHING = "Fishing"
+MODE_SWITCH_HIT = "Switch Hit"
+FARM_MODES = {
+    MODE_FISHING: "fishing",
+    MODE_SWITCH_HIT: "switch_hit",
+}
+
+# Switch Hit speed presets: delay (ms) between each hotbar switch
+SWITCH_SPEED_PRESETS = {
+    "Fast": "50",
+    "Normal": "200",
+    "Slow": "500",
+}
+
+MOVE_MODES = {
+    "Off": MOVE_MODE_OFF,
+    "Auto Monster": MOVE_MODE_AUTO_MONSTER,
+    "Random Move": MOVE_MODE_RANDOM,
+}
+
+MOVE_MODE_HINTS = {
+    "Off": "Stay in place — only switch items",
+    "Auto Monster": "Auto-walk to nearest monster (WASD) · avoids portals · S/S+A/S+D/W recovery",
+    "Random Move": "Patrol randomly around starting area (WASD)",
+}
+
+
 class AutoFarmLDApp(ctk.CTk):
     def __init__(self):
         super().__init__()
 
-        self.title("SAE Farm — Auto Fishing Studio")
+        self.title("SAE Farm — Auto Farm Studio")
         self.geometry("1220x790")
         self.minsize(1040, 680)
         self.configure(fg_color=BG_APP)
@@ -121,6 +155,16 @@ class AutoFarmLDApp(ctk.CTk):
         self._row_widgets: Dict[int, dict] = {}
         self._preset_buttons: Dict[str, ctk.CTkButton] = {}
         self._active_preset: str = "Balanced"
+        self._current_mode: str = MODE_FISHING
+        self._switch_speed_buttons: Dict[str, ctk.CTkButton] = {}
+        self._active_switch_speed: str = "Normal"
+        self._slot_buttons: Dict[str, ctk.CTkButton] = {}
+        self._slot_enabled: Dict[str, bool] = {s: s != "2" for s in HOTBAR_SLOTS}
+        self._active_move_mode_label: str = "Off"
+        self._move_wait_by_mode: Dict[str, str] = {
+            "Auto Monster": "0.4",
+            "Random Move": "3.0",
+        }
 
         self.server_hopper = ServerHopper(
             controller=self.controller,
@@ -136,7 +180,7 @@ class AutoFarmLDApp(ctk.CTk):
         self._build_ui()
         self.bind("<Button-1>", self._clear_entry_focus, add="+")
         self.protocol("WM_DELETE_WINDOW", self._on_close)
-        self.log_message("[OK] System initialized. Ready for multi-instance auto fishing.")
+        self.log_message("[OK] System initialized. Modes: Fishing / Switch Hit.")
         self.refresh_instances_async()
         self.after(3000, self._auto_refresh_tick)
 
@@ -209,16 +253,23 @@ class AutoFarmLDApp(ctk.CTk):
             height=13,
         ).grid(row=1, column=0, sticky="w")
 
-        ctk.CTkLabel(
+        # Farm mode selector: Fishing / Switch Hit
+        self.mode_selector = ctk.CTkSegmentedButton(
             brand,
-            text="AUTO FISHING",
-            fg_color=ACCENT_TINT,
-            text_color=ACCENT_TEXT,
-            corner_radius=6,
-            padx=9,
-            pady=3,
-            font=font(10, "bold"),
-        ).grid(row=0, column=2, padx=(12, 0), sticky="w")
+            values=list(FARM_MODES.keys()),
+            command=self._on_mode_change,
+            height=30,
+            corner_radius=8,
+            font=font(11, "bold"),
+            fg_color=BG_ELEVATED,
+            selected_color=ACCENT,
+            selected_hover_color=ACCENT_HOVER,
+            unselected_color=BG_ELEVATED,
+            unselected_hover_color=BTN_SEC_HOVER,
+            text_color=TEXT_PRIMARY,
+        )
+        self.mode_selector.set(MODE_FISHING)
+        self.mode_selector.grid(row=0, column=2, padx=(16, 0), sticky="w")
 
         # Right: Telemetry & utility controls
         controls = ctk.CTkFrame(top_bar, fg_color="transparent")
@@ -484,6 +535,7 @@ class AutoFarmLDApp(ctk.CTk):
         # Right: 3-card KPI strip
         kpi_row = ctk.CTkFrame(hero_top, fg_color="transparent")
         kpi_row.grid(row=0, column=1, sticky="e", padx=(14, 0))
+        self._kpi_titles: Dict[str, ctk.CTkLabel] = {}
 
         def _make_kpi(col: int, title: str, initial: str, val_color: str, pad_r: int = 8) -> ctk.CTkLabel:
             box = ctk.CTkFrame(
@@ -494,12 +546,14 @@ class AutoFarmLDApp(ctk.CTk):
                 border_color=BORDER_SUBTLE,
             )
             box.grid(row=0, column=col, padx=(0, pad_r))
-            ctk.CTkLabel(
+            title_lbl = ctk.CTkLabel(
                 box,
                 text=title,
                 font=font(9, "bold"),
                 text_color=TEXT_MUTED,
-            ).grid(row=0, column=0, padx=14, pady=(7, 0), sticky="w")
+            )
+            title_lbl.grid(row=0, column=0, padx=14, pady=(7, 0), sticky="w")
+            self._kpi_titles[title] = title_lbl
             val_lbl = ctk.CTkLabel(
                 box,
                 text=initial,
@@ -579,6 +633,7 @@ class AutoFarmLDApp(ctk.CTk):
         )
         cfg_box.grid(row=1, column=0, sticky="ew", pady=(0, 12))
         cfg_box.grid_columnconfigure(0, weight=1)
+        self.fishing_cfg_box = cfg_box
 
         cfg_header = ctk.CTkFrame(cfg_box, fg_color="transparent")
         cfg_header.grid(row=0, column=0, sticky="ew", padx=18, pady=(11, 10))
@@ -816,6 +871,9 @@ class AutoFarmLDApp(ctk.CTk):
             fg_color=BTN_SEC_BG,
         ).grid(row=0, column=1, sticky="e")
 
+        # ==================== 2b. SWITCH HIT CONFIGURATION CARD ====================
+        self._build_switch_hit_card(workspace)
+
         # ==================== 3. ACTIVITY LOG CONSOLE ====================
         log_frame = ctk.CTkFrame(
             workspace,
@@ -897,6 +955,382 @@ class AutoFarmLDApp(ctk.CTk):
         except Exception:
             pass
 
+    def _build_switch_hit_card(self, workspace):
+        box = ctk.CTkFrame(
+            workspace,
+            corner_radius=12,
+            fg_color=BG_SURFACE,
+            border_width=1,
+            border_color=BORDER_SUBTLE,
+        )
+        box.grid(row=1, column=0, sticky="ew", pady=(0, 12))
+        box.grid_columnconfigure(0, weight=1)
+        self.switch_cfg_box = box
+
+        # Header: title + flow + speed presets
+        header = ctk.CTkFrame(box, fg_color="transparent")
+        header.grid(row=0, column=0, sticky="ew", padx=18, pady=(11, 10))
+        header.grid_columnconfigure(1, weight=1)
+
+        ctk.CTkLabel(
+            header,
+            text="SWITCH HIT CONFIGURATION",
+            font=font(11, "bold"),
+            text_color=TEXT_MUTED,
+        ).grid(row=0, column=0, sticky="w")
+
+        ctk.CTkLabel(
+            header,
+            text="Loop hotbar slots  →  1 to 0  →  Repeat",
+            font=font(10),
+            text_color=TEXT_MUTED,
+        ).grid(row=0, column=1, padx=(14, 0), sticky="w")
+
+        speed_wrap = ctk.CTkFrame(header, fg_color="transparent")
+        speed_wrap.grid(row=0, column=2, sticky="e")
+        ctk.CTkLabel(
+            speed_wrap, text="Speed:", font=font(10, "bold"), text_color=TEXT_MUTED
+        ).grid(row=0, column=0, padx=(0, 6))
+        for col_idx, name in enumerate(SWITCH_SPEED_PRESETS):
+            active = name == self._active_switch_speed
+            btn = ctk.CTkButton(
+                speed_wrap,
+                text=name,
+                width=64,
+                height=24,
+                corner_radius=6,
+                fg_color=ACCENT_TINT if active else BG_ELEVATED,
+                hover_color=BTN_SEC_HOVER,
+                border_width=1,
+                border_color=ACCENT_BORDER if active else BORDER_SUBTLE,
+                text_color=ACCENT_TEXT if active else TEXT_SECONDARY,
+                font=font(10, "bold"),
+                command=lambda n=name: self._apply_switch_speed(n),
+            )
+            btn.grid(row=0, column=col_idx + 1, padx=(0 if col_idx == 0 else 4, 0))
+            self._switch_speed_buttons[name] = btn
+
+        make_divider(box, vertical=False).grid(row=1, column=0, sticky="ew")
+
+        # Hotbar slot toggles (1 2 3 4 5 6 7 8 9 0)
+        slot_row = ctk.CTkFrame(box, fg_color="transparent")
+        slot_row.grid(row=2, column=0, sticky="ew", padx=18, pady=(12, 6))
+        slot_row.grid_columnconfigure(0, weight=1)
+
+        slot_text = ctk.CTkFrame(slot_row, fg_color="transparent")
+        slot_text.grid(row=0, column=0, sticky="w")
+        ctk.CTkLabel(
+            slot_text, text="Loop Slots", height=18, font=font(12, "bold"), text_color=TEXT_PRIMARY
+        ).grid(row=0, column=0, sticky="w")
+        self.slot_summary_label = ctk.CTkLabel(
+            slot_text, text="", height=14, font=font(10), text_color=TEXT_MUTED
+        )
+        self.slot_summary_label.grid(row=1, column=0, sticky="w", pady=(1, 0))
+
+        slot_btns = ctk.CTkFrame(slot_row, fg_color="transparent")
+        slot_btns.grid(row=0, column=1, rowspan=2, sticky="e", padx=(10, 0))
+        for i, slot in enumerate(HOTBAR_SLOTS):
+            btn = ctk.CTkButton(
+                slot_btns,
+                text=slot,
+                width=34,
+                height=32,
+                corner_radius=7,
+                border_width=1,
+                hover_color=BTN_SEC_HOVER,
+                font=font(13, "bold"),
+                command=lambda s=slot: self._toggle_slot(s),
+            )
+            btn.grid(row=0, column=i, padx=(0 if i == 0 else 4, 0))
+            self._slot_buttons[slot] = btn
+        self._refresh_slot_buttons()
+
+        # Form grid
+        grid_wrap = ctk.CTkFrame(box, fg_color="transparent")
+        grid_wrap.grid(row=3, column=0, sticky="ew", padx=18, pady=(4, 10))
+        grid_wrap.grid_columnconfigure(0, weight=1)
+        grid_wrap.grid_columnconfigure(1, weight=0)
+        grid_wrap.grid_columnconfigure(2, weight=1)
+        make_divider(grid_wrap, vertical=True).grid(
+            row=0, column=1, rowspan=2, sticky="ns", padx=18, pady=4
+        )
+
+        def _field(r: int, c: int, title: str, subtitle: str) -> ctk.CTkFrame:
+            cell = ctk.CTkFrame(grid_wrap, fg_color="transparent")
+            cell.grid(row=r, column=c, sticky="ew", pady=6)
+            cell.grid_columnconfigure(0, weight=1)
+            ctk.CTkLabel(
+                cell, text=title, height=18, font=font(12, "bold"), text_color=TEXT_PRIMARY
+            ).grid(row=0, column=0, sticky="w")
+            ctk.CTkLabel(
+                cell, text=subtitle, height=14, font=font(10), text_color=TEXT_MUTED
+            ).grid(row=1, column=0, sticky="w", pady=(1, 0))
+            ctrl = ctk.CTkFrame(cell, fg_color="transparent")
+            ctrl.grid(row=0, column=1, rowspan=2, sticky="e", padx=(10, 0))
+            return ctrl
+
+        vcmd_int = (self.register(lambda s: s == "" or s.isdigit()), "%P")
+        vcmd_float = (
+            self.register(lambda s: s == "" or bool(re.fullmatch(r"\d*\.?\d*", s))),
+            "%P",
+        )
+
+        def _entry(
+            parent, default: str, width: int = 68, kind: str = "int"
+        ) -> ctk.CTkEntry:
+            ent = ctk.CTkEntry(
+                parent,
+                width=width,
+                height=30,
+                corner_radius=7,
+                fg_color=BG_INPUT,
+                border_width=1,
+                border_color=BORDER_DEFAULT,
+                text_color=TEXT_PRIMARY,
+                font=font(12, "bold"),
+                justify="center",
+                validate="key",
+                validatecommand=vcmd_float if kind == "float" else vcmd_int,
+            )
+            ent.insert(0, default)
+            ent.bind("<Key>", lambda _e, e=ent: e.configure(border_color=BORDER_DEFAULT))
+            return ent
+
+        # (0,0) Switch delay
+        c_delay = _field(0, 0, "Switch Delay", "Wait between each slot (lower = faster)")
+        self.switch_delay_entry = _entry(
+            c_delay, SWITCH_SPEED_PRESETS[self._active_switch_speed]
+        )
+        self.switch_delay_entry.grid(row=0, column=0)
+        self.switch_delay_entry.bind("<KeyRelease>", lambda _e: self._mark_custom_speed(), add="+")
+        ctk.CTkLabel(
+            c_delay, text="ms", font=font(11), text_color=TEXT_MUTED, width=18
+        ).grid(row=0, column=1, padx=(4, 0))
+
+        # (0,2) Auto-detect hotbar
+        c_auto = _field(0, 2, "Auto-Detect Hotbar", "Auto-find slots on any resolution & count")
+        self.auto_hotbar_var = ctk.BooleanVar(value=True)
+        ctk.CTkSwitch(
+            c_auto,
+            text="",
+            width=40,
+            switch_width=38,
+            switch_height=20,
+            variable=self.auto_hotbar_var,
+            progress_color=ACCENT,
+            button_color=TEXT_PRIMARY,
+            fg_color=BTN_SEC_BG,
+        ).grid(row=0, column=0, sticky="e")
+
+        # (1,0) Slot X range
+        c_x = _field(1, 0, "Slot 1 / Slot 0 X", "Center X of first & last hotbar slot")
+        self.slot1_x_entry = _entry(c_x, "362", width=58)
+        self.slot1_x_entry.grid(row=0, column=0)
+        ctk.CTkLabel(c_x, text="→", font=font(11), text_color=TEXT_MUTED, width=16).grid(
+            row=0, column=1
+        )
+        self.slot0_x_entry = _entry(c_x, "1238", width=58)
+        self.slot0_x_entry.grid(row=0, column=2)
+
+        # (1,2) Hotbar Y
+        c_y = _field(1, 2, "Hotbar Y", "Screen Y of the hotbar (1600×900 default)")
+        self.hotbar_y_entry = _entry(c_y, "848")
+        self.hotbar_y_entry.grid(row=0, column=0)
+        ctk.CTkLabel(c_y, text="px", font=font(11), text_color=TEXT_MUTED, width=18).grid(
+            row=0, column=1, padx=(4, 0)
+        )
+
+        make_divider(box, vertical=False).grid(row=4, column=0, sticky="ew")
+
+        # Optional Auto Move footer row
+        move_row = ctk.CTkFrame(box, fg_color="transparent")
+        move_row.grid(row=5, column=0, sticky="ew", padx=18, pady=(10, 10))
+        move_row.grid_columnconfigure(0, weight=1)
+
+        move_top = ctk.CTkFrame(move_row, fg_color="transparent")
+        move_top.grid(row=0, column=0, sticky="ew")
+        move_top.grid_columnconfigure(0, weight=1)
+
+        move_text = ctk.CTkFrame(move_top, fg_color="transparent")
+        move_text.grid(row=0, column=0, sticky="w")
+        ctk.CTkLabel(
+            move_text,
+            text="Auto Move",
+            height=18,
+            font=font(12, "bold"),
+            text_color=TEXT_PRIMARY,
+        ).grid(row=0, column=0, sticky="w")
+        self.move_hint_label = ctk.CTkLabel(
+            move_text,
+            text=MOVE_MODE_HINTS["Off"],
+            height=14,
+            font=font(10),
+            text_color=TEXT_MUTED,
+        )
+        self.move_hint_label.grid(row=1, column=0, sticky="w", pady=(1, 0))
+
+        self.move_mode_var = ctk.StringVar(value="Off")
+        ctk.CTkSegmentedButton(
+            move_top,
+            values=list(MOVE_MODES.keys()),
+            variable=self.move_mode_var,
+            command=self._on_move_mode_change,
+            height=28,
+            corner_radius=7,
+            font=font(10, "bold"),
+            fg_color=BG_ELEVATED,
+            selected_color=ACCENT,
+            selected_hover_color=ACCENT_HOVER,
+            unselected_color=BG_ELEVATED,
+            unselected_hover_color=BTN_SEC_HOVER,
+            text_color=TEXT_PRIMARY,
+        ).grid(row=0, column=1, sticky="e", padx=(10, 0))
+
+        # Sub-bar: Step, Wait, and Smart Camera (for Auto Monster)
+        move_opts = ctk.CTkFrame(move_row, fg_color="transparent")
+        move_opts.grid(row=1, column=0, sticky="ew", pady=(8, 0))
+        move_opts.grid_columnconfigure(7, weight=1)
+
+        ctk.CTkLabel(
+            move_opts, text="Step", font=font(10, "bold"), text_color=TEXT_MUTED
+        ).grid(row=0, column=0, padx=(0, 5))
+        self.move_step_entry = _entry(move_opts, "350", width=56)
+        self.move_step_entry.grid(row=0, column=1)
+        ctk.CTkLabel(
+            move_opts, text="ms", font=font(10), text_color=TEXT_MUTED
+        ).grid(row=0, column=2, padx=(4, 14))
+
+        ctk.CTkLabel(
+            move_opts, text="Wait", font=font(10, "bold"), text_color=TEXT_MUTED
+        ).grid(row=0, column=3, padx=(0, 5))
+        self.move_pause_entry = _entry(move_opts, "3.0", width=56, kind="float")
+        self.move_pause_entry.grid(row=0, column=4)
+        self.move_pause_entry.bind(
+            "<KeyRelease>", lambda _e: self._remember_move_wait(), add="+"
+        )
+        ctk.CTkLabel(
+            move_opts, text="s", font=font(10), text_color=TEXT_MUTED
+        ).grid(row=0, column=5, padx=(4, 0))
+
+        self.smart_cam_var = ctk.BooleanVar(value=True)
+        self.smart_cam_checkbox = ctk.CTkCheckBox(
+            move_opts,
+            text="Smart Camera  (bird's-eye view + auto-rotate scan)",
+            variable=self.smart_cam_var,
+            checkbox_width=16,
+            checkbox_height=16,
+            corner_radius=4,
+            border_width=1,
+            fg_color=ACCENT,
+            hover_color=ACCENT_HOVER,
+            border_color=BORDER_DEFAULT,
+            checkmark_color="#FFFFFF",
+            font=font(11, "bold"),
+            text_color=TEXT_PRIMARY,
+        )
+        self.smart_cam_checkbox.grid(row=0, column=8, sticky="e")
+
+        self._on_move_mode_change("Off", log=False)
+        box.grid_remove()  # Hidden until Switch Hit mode is selected
+
+    # ==================== FARM MODE ====================
+    def _on_mode_change(self, mode: str):
+        if mode not in FARM_MODES:
+            return
+        self._current_mode = mode
+        if mode == MODE_SWITCH_HIT:
+            self.fishing_cfg_box.grid_remove()
+            self.switch_cfg_box.grid()
+        else:
+            self.switch_cfg_box.grid_remove()
+            self.fishing_cfg_box.grid()
+        self.log_message(f"[OK] Farm mode: {mode}. Start buttons now run {mode}.")
+        self._sync_hero_controls()
+
+    def _count_word(self) -> str:
+        return "Cycles" if self._current_mode == MODE_SWITCH_HIT else "Catches"
+
+    def _toggle_slot(self, slot: str):
+        self._slot_enabled[slot] = not self._slot_enabled.get(slot, False)
+        self._refresh_slot_buttons()
+
+    def _refresh_slot_buttons(self):
+        for slot, btn in self._slot_buttons.items():
+            on = self._slot_enabled.get(slot, False)
+            btn.configure(
+                fg_color=ACCENT_TINT if on else BG_INPUT,
+                border_color=ACCENT_BORDER if on else BORDER_SUBTLE,
+                text_color=ACCENT_TEXT if on else TEXT_MUTED,
+            )
+        enabled = [s for s in HOTBAR_SLOTS if self._slot_enabled.get(s)]
+        skipped = [s for s in HOTBAR_SLOTS if not self._slot_enabled.get(s)]
+        if enabled:
+            txt = f"Loop: {' › '.join(enabled)}"
+            if skipped:
+                txt += f"   ·   Skip: {', '.join(skipped)}"
+        else:
+            txt = "No slots selected — click numbers to enable"
+        if hasattr(self, "slot_summary_label"):
+            self.slot_summary_label.configure(
+                text=txt, text_color=TEXT_MUTED if enabled else DANGER_TEXT
+            )
+
+    def _apply_switch_speed(self, name: str):
+        val = SWITCH_SPEED_PRESETS.get(name)
+        if val is None:
+            return
+        self._set_entry(self.switch_delay_entry, val)
+        self._highlight_switch_speed(name)
+        self.log_message(f"[OK] Switch Hit speed: {name} ({val} ms per switch).")
+
+    def _highlight_switch_speed(self, name: Optional[str]):
+        self._active_switch_speed = name or ""
+        for n, btn in self._switch_speed_buttons.items():
+            active = n == name
+            btn.configure(
+                fg_color=ACCENT_TINT if active else BG_ELEVATED,
+                border_color=ACCENT_BORDER if active else BORDER_SUBTLE,
+                text_color=ACCENT_TEXT if active else TEXT_SECONDARY,
+            )
+
+    def _mark_custom_speed(self):
+        raw = self.switch_delay_entry.get().strip()
+        match = next((n for n, v in SWITCH_SPEED_PRESETS.items() if v == raw), None)
+        self._highlight_switch_speed(match)
+
+    def _remember_move_wait(self):
+        if self._active_move_mode_label in self._move_wait_by_mode:
+            raw = self.move_pause_entry.get().strip()
+            if raw:
+                self._move_wait_by_mode[self._active_move_mode_label] = raw
+
+    def _on_move_mode_change(self, mode_label: str, log: bool = True):
+        if mode_label not in MOVE_MODES:
+            return
+        self._remember_move_wait()
+        self._active_move_mode_label = mode_label
+        self.move_hint_label.configure(text=MOVE_MODE_HINTS[mode_label])
+        enabled = mode_label != "Off"
+        if enabled and mode_label in self._move_wait_by_mode:
+            self.move_pause_entry.configure(state="normal")
+            self._set_entry(self.move_pause_entry, self._move_wait_by_mode[mode_label])
+        st = "normal" if enabled else "disabled"
+        tc = TEXT_PRIMARY if enabled else TEXT_MUTED
+        for ent in (self.move_step_entry, self.move_pause_entry):
+            ent.configure(state=st, text_color=tc)
+        is_monster = mode_label == "Auto Monster"
+        self.smart_cam_checkbox.configure(
+            state="normal" if is_monster else "disabled",
+            text_color=TEXT_PRIMARY if is_monster else TEXT_MUTED,
+        )
+        if log:
+            extra = (
+                f" (wait {self._move_wait_by_mode[mode_label]}s)"
+                if mode_label in self._move_wait_by_mode
+                else ""
+            )
+            self.log_message(f"[OK] Switch Hit Auto Move: {mode_label}{extra}.")
+
     def _build_status_bar(self):
         status_bar = ctk.CTkFrame(
             self,
@@ -950,6 +1384,12 @@ class AutoFarmLDApp(ctk.CTk):
 
     def apply_tap_coordinates(self, x: int, y: int):
         """Updates macro Tap X / Tap Y fields (e.g. from Diagnostics preview click)."""
+        if self._current_mode == MODE_SWITCH_HIT:
+            self._set_entry(self.hotbar_y_entry, str(max(0, y)))
+            self.log_message(
+                f"[OK] Applied picked Y={y} to Switch Hit 'Hotbar Y' (X {x} ignored — set Slot 1 / Slot 0 X manually)."
+            )
+            return
         self._set_entry(self.cast_x_entry, str(max(0, x)))
         self._set_entry(self.cast_y_entry, str(max(0, y)))
         self.log_message(f"[OK] Applied tap coordinates ({x}, {y}) to Macro Configuration.")
@@ -1068,7 +1508,7 @@ class AutoFarmLDApp(ctk.CTk):
             return "err"
         if "[WARN]" in upper or "TIMEOUT" in upper:
             return "warn"
-        if "[OK]" in upper or "CAUGHT" in upper or "CATCH" in upper or "[FISHING]" in upper:
+        if "[OK]" in upper or "CAUGHT" in upper or "CATCH" in upper or "[FISHING]" in upper or "[SWITCH HIT" in upper:
             return "ok"
         if "[GAME]" in upper or "[OPEN GAME" in upper or "ADB" in upper:
             return "info"
@@ -1167,7 +1607,7 @@ class AutoFarmLDApp(ctk.CTk):
         """Returns (text_color, pill_bg_color) for a bot state."""
         if state in ("IDLE", "STOPPED"):
             return TEXT_SECONDARY, BG_ELEVATED
-        if "CLICKING" in state:
+        if "CLICKING" in state or "SWITCHING" in state:
             return ACCENT_TEXT, ACCENT_TINT
         return WARN_TEXT, WARN_TINT
 
@@ -1209,7 +1649,8 @@ class AutoFarmLDApp(ctk.CTk):
         inst = self._instance_by_index(index)
         st_txt, _ = self._instance_status_meta(inst)
         if catches > 0:
-            return f"{st_txt} · {catches} catches", TEXT_SECONDARY
+            word = "cycles" if self.fishing_manager.get_mode(index) == "switch_hit" else "catches"
+            return f"{st_txt} · {catches} {word}", TEXT_SECONDARY
         return st_txt, TEXT_MUTED
 
     def _sync_hero_controls(self):
@@ -1219,7 +1660,8 @@ class AutoFarmLDApp(ctk.CTk):
         total_inst = len(self.instances)
         running_list = self.fishing_manager.running_indices()
         running_count = len(running_list)
-        total_catches = self.fishing_manager.total_catches()
+        active_mode_key = FARM_MODES[self._current_mode]
+        total_catches = self.fishing_manager.total_catches(active_mode_key)
 
         ready_count = sum(
             1
@@ -1274,7 +1716,7 @@ class AutoFarmLDApp(ctk.CTk):
                 text_color=st_fg,
                 fg_color=st_bg,
             )
-            sel_catches = self.fishing_manager.get_catches(idx)
+            sel_catches = self.fishing_manager.get_catches(idx, active_mode_key)
         else:
             preview = ", ".join(f"#{i}" for i in sel_indices[:4])
             if sel_count > 4:
@@ -1294,7 +1736,9 @@ class AutoFarmLDApp(ctk.CTk):
                     text_color=TEXT_SECONDARY,
                     fg_color=BG_ELEVATED,
                 )
-            sel_catches = sum(self.fishing_manager.get_catches(i) for i in sel_indices)
+            sel_catches = sum(
+                self.fishing_manager.get_catches(i, active_mode_key) for i in sel_indices
+            )
 
         # Primary Start / Stop / Open Game buttons for selected instances
         startable = [i for i in sel_indices if not self.fishing_manager.is_running(i)]
@@ -1342,10 +1786,13 @@ class AutoFarmLDApp(ctk.CTk):
             text_color=ACCENT_TEXT if running_count > 0 else TEXT_SECONDARY,
         )
         self.header_catches_label.configure(
-            text=f"{total_catches} Catches",
+            text=f"{total_catches} {self._count_word()}",
             fg_color=ACCENT_TINT if total_catches > 0 else BG_ELEVATED,
             text_color=ACCENT_TEXT if total_catches > 0 else TEXT_SECONDARY,
         )
+        kpi_total = self._kpi_titles.get("TOTAL CATCHES")
+        if kpi_total is not None:
+            kpi_total.configure(text=f"TOTAL {self._count_word().upper()}")
 
         # KPI counters
         self.active_bots_val.configure(
@@ -1867,8 +2314,68 @@ class AutoFarmLDApp(ctk.CTk):
             cast_y=max(0, parsed["Tap Y"]),
         )
 
+    def _read_switch_hit_config(self) -> Optional[SwitchHitConfig]:
+        move_label = self.move_mode_var.get()
+        move_mode = MOVE_MODES.get(move_label, MOVE_MODE_OFF)
+        fields = [
+            ("Switch Delay", self.switch_delay_entry, int, "integer"),
+            ("Slot 1 X", self.slot1_x_entry, int, "integer"),
+            ("Slot 0 X", self.slot0_x_entry, int, "integer"),
+            ("Hotbar Y", self.hotbar_y_entry, int, "integer"),
+        ]
+        if move_mode != MOVE_MODE_OFF:
+            fields.extend(
+                [
+                    ("Move Step", self.move_step_entry, int, "integer"),
+                    ("Move Wait", self.move_pause_entry, float, "number"),
+                ]
+            )
+        parsed = {}
+        for _, entry, _, _ in fields:
+            entry.configure(border_color=BORDER_DEFAULT)
+        for label, entry, parser, kind_label in fields:
+            raw = entry.get().strip()
+            try:
+                val = parser(raw)
+                if parser is float and not math.isfinite(val):
+                    raise ValueError("must be finite")
+                parsed[label] = val
+            except ValueError:
+                entry.configure(border_color=DANGER)
+                entry.focus_set()
+                self.log_message(
+                    f"[ERROR] Invalid '{label}' value: {raw!r} (expected a valid {kind_label})."
+                )
+                return None
+
+        slots = [s for s in HOTBAR_SLOTS if self._slot_enabled.get(s)]
+        if not slots:
+            self.log_message("[ERROR] Switch Hit: enable at least one hotbar slot.")
+            return None
+
+        wait_sec = max(0.0, min(60.0, float(parsed.get("Move Wait", 3.0))))
+        return SwitchHitConfig(
+            slots=slots,
+            switch_delay_ms=max(0, min(10000, parsed["Switch Delay"])),
+            auto_detect_hotbar=bool(self.auto_hotbar_var.get()),
+            input_method="tap",
+            slot1_x=max(0, parsed["Slot 1 X"]),
+            slot0_x=max(0, parsed["Slot 0 X"]),
+            hotbar_y=max(0, parsed["Hotbar Y"]),
+            move_mode=move_mode,
+            move_step_ms=max(120, min(2000, parsed.get("Move Step", 350))),
+            move_pause_ms=int(round(wait_sec * 1000)),
+            smart_camera=bool(self.smart_cam_var.get()) if move_mode == MOVE_MODE_AUTO_MONSTER else False,
+        )
+
+    def _read_farm_config(self):
+        """Returns the config for the currently selected farm mode."""
+        if self._current_mode == MODE_SWITCH_HIT:
+            return self._read_switch_hit_config()
+        return self._read_fishing_config()
+
     def _start_fishing_for(self, index: int):
-        cfg = self._read_fishing_config()
+        cfg = self._read_farm_config()
         if not cfg:
             return
         self.fishing_manager.start(index, cfg)
@@ -1889,17 +2396,17 @@ class AutoFarmLDApp(ctk.CTk):
         if not sel:
             self.log_message("[WARN] Select one or more instances in the list first.")
             return
-        cfg = self._read_fishing_config()
+        cfg = self._read_farm_config()
         if not cfg:
             return
         started = []
         for idx in sel:
             if not self.fishing_manager.is_running(idx):
-                self.fishing_manager.start(idx, cfg)
-                started.append(f"#{idx}")
+                if self.fishing_manager.start(idx, cfg):
+                    started.append(f"#{idx}")
         if started:
             self.log_message(
-                f"[FISHING] Started farm on selected: {', '.join(started)}"
+                f"[{self._current_mode.upper()}] Started on selected: {', '.join(started)}"
             )
             self._refresh_visible_rows()
 
@@ -1912,12 +2419,12 @@ class AutoFarmLDApp(ctk.CTk):
                 stopped.append(f"#{idx}")
         if stopped:
             self.log_message(
-                f"[FISHING] Stopped farm on selected: {', '.join(stopped)}"
+                f"[INFO] Stopped farm on selected: {', '.join(stopped)}"
             )
             self._refresh_visible_rows()
 
     def _start_all_fishing(self):
-        cfg = self._read_fishing_config()
+        cfg = self._read_farm_config()
         if not cfg:
             return
         if not self.instances:
@@ -1928,11 +2435,11 @@ class AutoFarmLDApp(ctk.CTk):
             if self.fishing_manager.is_running(inst.index):
                 continue
             if inst.adb_status == "device" or inst.is_running:
-                self.fishing_manager.start(inst.index, cfg)
-                started.append(f"#{inst.index}")
+                if self.fishing_manager.start(inst.index, cfg):
+                    started.append(f"#{inst.index}")
         if started:
             self.log_message(
-                f"[FISHING] Started multi-instance farm on: {', '.join(started)}"
+                f"[{self._current_mode.upper()}] Started multi-instance farm on: {', '.join(started)}"
             )
             self._refresh_visible_rows()
         else:
@@ -1943,7 +2450,7 @@ class AutoFarmLDApp(ctk.CTk):
     def _stop_all_fishing(self):
         if not self.fishing_manager.any_running():
             return
-        self.log_message("[FISHING] Stopping all running Fishing Farm instances...")
+        self.log_message("[INFO] Stopping all running farm instances...")
         self.fishing_manager.stop_all()
         self._refresh_visible_rows()
 
